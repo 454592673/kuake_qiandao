@@ -117,9 +117,42 @@ class CheckinTests(unittest.TestCase):
 
 class EmailTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, dict(MAIL, SMTP_PORT="587")))
+        self.enterContext(patch.dict(os.environ, dict(MAIL, SMTP_PORT="587", MAIL_PROVIDER="")))
         self.smtp = self.enterContext(patch("main.smtplib.SMTP"))
         self.secure = self.enterContext(patch("main.smtplib.SMTP_SSL"))
+
+    def test_qq_uses_fixed_tls_endpoint(self):
+        os.environ.update(MAIL_PROVIDER="qq", EMAIL="test@qq.com")
+        main.send_email("test")
+        self.smtp.assert_not_called()
+        self.assertEqual(self.secure.call_args.args, ("smtp.qq.com", 465))
+        server = self.secure.return_value
+        server.ehlo_or_helo_if_needed.assert_called_once()
+        server.login.assert_called_once_with("test@qq.com", "dummy", initial_response_ok=False)
+        server.send_message.assert_called_once()
+        server.close.assert_called_once()
+
+    def test_qq_refuses_mismatched_credentials(self):
+        os.environ["MAIL_PROVIDER"] = "qq"
+        for address in ("test@example.invalid", "bad@x@qq.com", "@qq.com", "test@qq.com.invalid"):
+            os.environ["EMAIL"] = address
+            with redirect_stdout(io.StringIO()) as out:
+                main.send_email("test")
+            self.assertIn("::warning", out.getvalue())
+            self.assertNotIn(address, out.getvalue())
+        self.smtp.assert_not_called()
+        self.secure.assert_not_called()
+
+    def test_qq_disconnect_during_login(self):
+        os.environ.update(MAIL_PROVIDER="qq", EMAIL="test@qq.com")
+        server = self.secure.return_value
+        server.login.side_effect = smtplib.SMTPServerDisconnected("dummy")
+        with redirect_stdout(io.StringIO()) as out:
+            main.send_email("test")
+        self.assertIn("登录失败 (SMTPServerDisconnected)", out.getvalue())
+        self.assertNotIn("dummy", out.getvalue())
+        server.send_message.assert_not_called()
+        server.close.assert_called_once()
 
     def test_ssl(self):
         os.environ["SMTP_PORT"] = "465"

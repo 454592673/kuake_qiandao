@@ -126,7 +126,20 @@ def send_email(body):
     host, port, email, password = (
         os.getenv(key, "").strip() for key in ("SMTP_SERVER", "SMTP_PORT", "EMAIL", "PASSWORD")
     )
-    if not any((host, port, email, password)):
+    qq = os.getenv("MAIL_PROVIDER", "").strip().lower() == "qq"
+    if qq:
+        if not email and not password:
+            logger.info("未配置邮件通知，跳过")
+            return
+        # 不把其他服务商的账号和凭据提交给 QQ 邮箱。
+        local, _, domain = email.partition("@")
+        if not local or domain.lower() != "qq.com" or not password:
+            print(
+                "::warning title=签到已确认，邮件通知未发送::请核对 EMAIL 和 PASSWORD 是否为完整 QQ 邮箱地址及 SMTP 授权码"
+            )
+            return
+        host, port = "smtp.qq.com", "465"
+    elif not any((host, port, email, password)):
         logger.info("未配置邮件通知，跳过")
         return
     stage = "检查配置"
@@ -150,8 +163,14 @@ def send_email(body):
             if port != 465:
                 stage = "STARTTLS"
                 server.starttls(context=context)
+            if qq:
+                stage = "SMTP 握手"
+                server.ehlo_or_helo_if_needed()
             stage = "登录"
-            server.login(email, password)
+            if qq:
+                server.login(email, password, initial_response_ok=False)
+            else:
+                server.login(email, password)
             stage = "提交邮件"
             server.send_message(msg)
         finally:
@@ -159,7 +178,10 @@ def send_email(body):
     except (OSError, smtplib.SMTPException, ValueError) as exc:
         code = getattr(exc, "smtp_code", None)
         detail = f"SMTP {code}" if type(code) is int else type(exc).__name__
-        print(f"::warning title=签到已确认，邮件通知失败::{stage}失败 ({detail})")
+        hint = ""
+        if qq and stage == "登录":
+            hint = "，请检查 QQ 邮箱 SMTP 服务、授权码及登录安全提醒"
+        print(f"::warning title=签到已确认，邮件通知失败::{stage}失败 ({detail}){hint}")
         return
     logger.info("邮件已提交给 SMTP 服务器")
 

@@ -27,17 +27,23 @@
 
 ### 可选配置
 
-> qq邮箱可访问网页的，然后点击头像，进入账号与安全，如图获取授权码即密码
-> 服务器：smtp.qq.com 端口：587
-> **其他邮箱自行搜索**
+当前签到工作流使用 QQ 邮箱（`MAIL_PROVIDER: qq`），固定连接 `smtp.qq.com:465`，使用 SSL/TLS。只需在仓库 Settings → Secrets and variables → Actions 中设置以下两个 Secrets。
+
+| 名称 | 内容 |
+| --- | --- |
+| `EMAIL` | 完整的 `@qq.com` 邮箱地址，发件人和收件人均为该地址 |
+| `PASSWORD` | QQ 邮箱开启 SMTP 服务后生成的授权码，请勿填写 QQ 登录密码 |
+
+两项均留空时跳过通知。请先在 QQ 邮箱的账号与安全设置中开启 SMTP。不要将授权码写入代码、日志或截图。
+
 ![邮箱](docs/邮箱配置.png)
 
-|   邮件通知配置    |    说明     |
-|:-----------:|:---------:|
-| SMTP_SERVER | smtp服务器地址 |
-|  SMTP_PORT  | 465 使用 SSL，587 使用 STARTTLS，留空默认 587   |
-|    EMAIL    |  接收通知的邮箱  |
-|  PASSWORD   |  邮箱的授权码   |
+QQ 模式忽略旧的 `SMTP_SERVER` 和 `SMTP_PORT`。如需使用其他邮箱，请将工作流中的 `MAIL_PROVIDER: qq` 替换为下面两行，并设置相应的 Secrets。端口 465 使用 SSL，其他端口使用 STARTTLS，留空默认 587。
+
+```yaml
+SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+SMTP_PORT: ${{ secrets.SMTP_PORT }}
+```
 
 ## Github Actions自动签到配置
 
