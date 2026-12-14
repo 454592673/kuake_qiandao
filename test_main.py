@@ -120,6 +120,7 @@ class EmailTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, dict(MAIL, SMTP_PORT="587", MAIL_PROVIDER="")))
         self.smtp = self.enterContext(patch("main.smtplib.SMTP"))
         self.secure = self.enterContext(patch("main.smtplib.SMTP_SSL"))
+        self.secure.return_value.esmtp_features = {"auth": " LOGIN PLAIN XOAUTH XOAUTH2 LOGIN"}
 
     def test_qq_uses_fixed_tls_endpoint(self):
         os.environ.update(MAIL_PROVIDER="qq", EMAIL="test@qq.com")
@@ -128,7 +129,8 @@ class EmailTests(unittest.TestCase):
         self.assertEqual(self.secure.call_args.args, ("smtp.qq.com", 465))
         server = self.secure.return_value
         server.ehlo_or_helo_if_needed.assert_called_once()
-        server.login.assert_called_once_with("test@qq.com", "dummy", initial_response_ok=False)
+        server.login.assert_not_called()
+        server.auth.assert_called_once_with("LOGIN", server.auth_login, initial_response_ok=False)
         server.send_message.assert_called_once()
         server.close.assert_called_once()
 
@@ -146,13 +148,38 @@ class EmailTests(unittest.TestCase):
     def test_qq_disconnect_during_login(self):
         os.environ.update(MAIL_PROVIDER="qq", EMAIL="test@qq.com")
         server = self.secure.return_value
-        server.login.side_effect = smtplib.SMTPServerDisconnected("dummy")
+        server.auth.side_effect = smtplib.SMTPServerDisconnected("dummy")
         with redirect_stdout(io.StringIO()) as out:
             main.send_email("test")
         self.assertIn("登录失败 (SMTPServerDisconnected)", out.getvalue())
         self.assertNotIn("dummy", out.getvalue())
         server.send_message.assert_not_called()
         server.close.assert_called_once()
+
+    def test_qq_auth_failure_is_not_retried_or_exposed(self):
+        os.environ.update(MAIL_PROVIDER="qq", EMAIL="test@qq.com")
+        server = self.secure.return_value
+        server.auth.side_effect = smtplib.SMTPAuthenticationError(
+            502, b"Invalid input from test@qq.com"
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            main.send_email("test")
+        self.assertIn("LOGIN 登录失败 (SMTP 502)", out.getvalue())
+        self.assertIn("拒绝了登录输入", out.getvalue())
+        self.assertNotIn("test@qq.com", out.getvalue())
+        server.auth.assert_called_once()
+        server.login.assert_not_called()
+        server.send_message.assert_not_called()
+        server.close.assert_called_once()
+
+    def test_qq_without_login_uses_negotiation(self):
+        os.environ.update(MAIL_PROVIDER="qq", EMAIL="test@qq.com")
+        server = self.secure.return_value
+        server.esmtp_features = {"auth": " PLAIN"}
+        main.send_email("test")
+        server.auth.assert_not_called()
+        server.login.assert_called_once_with("test@qq.com", "dummy")
+        server.send_message.assert_called_once()
 
     def test_ssl(self):
         os.environ["SMTP_PORT"] = "465"

@@ -167,8 +167,11 @@ def send_email(body):
                 stage = "SMTP 握手"
                 server.ehlo_or_helo_if_needed()
             stage = "登录"
-            if qq:
-                server.login(email, password, initial_response_ok=False)
+            if qq and "LOGIN" in server.esmtp_features.get("auth", "").upper().split():
+                # QQ 支持 LOGIN 时直接使用它。login() 会先试 PLAIN，并可能覆盖首次失败原因。
+                stage = "LOGIN 登录"
+                server.user, server.password = email, password
+                server.auth("LOGIN", server.auth_login, initial_response_ok=False)
             else:
                 server.login(email, password)
             stage = "提交邮件"
@@ -179,8 +182,18 @@ def send_email(body):
         code = getattr(exc, "smtp_code", None)
         detail = f"SMTP {code}" if type(code) is int else type(exc).__name__
         hint = ""
-        if qq and stage == "登录":
-            hint = "，请检查 QQ 邮箱 SMTP 服务、授权码及登录安全提醒"
+        if qq and stage.endswith("登录"):
+            # 服务端原文可能含账号或 IP，日志只给出预定义的分类。
+            reply = getattr(exc, "smtp_error", b"")
+            reply = reply.lower() if isinstance(reply, bytes) else b""
+            if b"invalid input" in reply:
+                hint = "，服务器拒绝了登录输入"
+            elif b"not implemented" in reply or b"not supported" in reply:
+                hint = "，服务器不支持此认证命令"
+            elif code == 535:
+                hint = "，请核对 SMTP 服务、邮箱账号和授权码"
+            elif code == 502:
+                hint = "，服务器拒绝了认证命令，请查看 QQ 邮箱登录安全提醒"
         print(f"::warning title=签到已确认，邮件通知失败::{stage}失败 ({detail}){hint}")
         return
     logger.info("邮件已提交给 SMTP 服务器")
