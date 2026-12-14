@@ -1,152 +1,186 @@
-import smtplib
-from datetime import datetime
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from pprint import pprint
-from loguru import logger
-import httpx
 import os
+import smtplib
+import ssl
+import time
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 
-# 夸克
-kps = os.getenv("QUARK_KPS")
-sign = os.getenv("QUARK_SIGN")
-vcode = os.getenv("QUARK_VCODE")
+import httpx
+from loguru import logger
 
-if kps is None or sign is None or vcode is None:
-    logger.error("请设置 QUARK_KPS 或者 QUARK_SIGN 或者 QUARK_VCODE")
-    raise ValueError("请设置 QUARK_KPS 或者 QUARK_SIGN 或者 QUARK_VCODE")
-
-# 邮箱通知
-SMTP_SERVER = os.getenv("SMTP_SERVER")
-SMTP_PORT = os.getenv("SMTP_PORT", default=25)  # 587 TLS 端口，使用 465 代表 SSL
-EMAIL = os.getenv("EMAIL")  # 你的邮箱
-PASSWORD = os.getenv("PASSWORD")  # 你的 SMTP 授权码（不是邮箱密码）
-
-# 测试环境
-# SMTP_SERVER = "smtp.163.com"
-# SMTP_PORT = 25
-# EMAIL = "xxx@163.com"  # 你的邮箱
-# PASSWORD = "xxx"  # 你的 SMTP 授权码（不是邮箱密码）
-
-config_is_ok = False
-
-if SMTP_SERVER is not None and SMTP_PORT is not None and EMAIL is not None and PASSWORD is not None:
-    config_is_ok = True
+BASE_URL = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/"
+BACKOFF = (5, 15, 45)
+CHINA = timezone(timedelta(hours=8))
 
 
-def query_balance():
-    """
-    查询抽奖余额
-    """
-    url = "https://coral2.quark.cn/currency/v1/queryBalance"
-    querystring = {
-        "moduleCode": "1f3563d38896438db994f118d4ff53cb",
-        "kps": kps,
-    }
-    response = httpx.get(url=url, params=querystring)
-    response.raise_for_status()
-    pprint(response.json())
+class CheckinError(Exception):
+    """只包含可公开记录的错误，不携带 URL、响应正文或凭据。"""
 
 
-def human_unit(bytes_: int) -> str:
-    """
-    人类可读单位
-    :param bytes_: 字节数
-    :return: 返回 MB GB TB
-    """
-    units = ("MB", "GB", "TB", "PB")
-    bytes_ = bytes_ / 1024 / 1024
-    i = 0
-    while bytes_ >= 1024:
-        bytes_ /= 1024
-        i += 1
-    return f"{bytes_:.2f} {units[i]}"
+class RetryableError(CheckinError):
+    pass
 
 
-def send_email(body: str):
-    SUBJECT = "夸克网盘自动签到"
+def quark_params():
+    params = {"pr": "ucpro", "fr": "android"}
+    for key in ("kps", "sign", "vcode"):
+        name = "QUARK_" + key.upper()
+        value = os.getenv(name, "").strip()
+        if not value:
+            raise CheckinError(f"缺少配置 {name}")
+        params[key] = value
+    return params
+
+
+def request(client, endpoint):
     try:
-        # 创建邮件对象
-        msg = MIMEMultipart()
-        msg["From"] = EMAIL
-        msg["To"] = EMAIL
-        msg["Subject"] = SUBJECT
-        # 添加邮件正文
-        msg.attach(MIMEText(body, "plain"))
-
-        # 连接 SMTP 服务器
-        server = smtplib.SMTP(SMTP_SERVER, int(SMTP_PORT))
-        server.starttls()
-        server.login(EMAIL, PASSWORD)  # 登录 SMTP 服务器
-        server.sendmail(EMAIL, EMAIL, msg.as_string())  # 发送邮件
-        server.quit()  # 关闭连接
-    except Exception as e:
-        logger.error(f"邮件发送失败: {e}")
-
-
-def user_info():
-    """
-    获取用户信息
-    :return: None
-    """
-    url = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/info"
-    querystring = {
-        "pr": "ucpro",
-        "fr": "android",
-        "kps": kps,
-        "sign": sign,
-        "vcode": vcode,
-    }
-    response = httpx.get(url=url, params=querystring)
-    response.raise_for_status()
-    content = response.json()
-    if content["code"] != 0:
-        logger.warning(content["message"])
-    else:
-        data = content["data"]
-        super_vip_exp_at = "未知"
-        if not data.get('super_vip_exp_at', None) is None:
-            super_vip_exp_at = datetime.fromtimestamp(
-                data["super_vip_exp_at"] / 1000
-            ).strftime("%Y-%m-%d %H:%M:%S")
-        cap_sign = data["cap_sign"]
-        notify_message = ""
-        if cap_sign["sign_daily"]:
-            notify_message += (f"今日已签到，获得容量: {human_unit(cap_sign['sign_daily_reward'])},"
-                               f" 签到进度: {cap_sign['sign_progress']}\n")
-        notify_message += (f"会员类型：{data['member_type']}, 过期时间：{super_vip_exp_at}, 总计容量："
-                           f"{human_unit(data['total_capacity'])}, 使用容量：{human_unit(data['use_capacity'])}, "
-                           f"使用百分比：{data['use_capacity'] / data['total_capacity'] * 100:.2f}%")
-        logger.info(notify_message)
-        if config_is_ok:
-            send_email(notify_message)
-
-
-def checkin():
-    """
-    签到
-    :return: None
-    """
-    url = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/sign"
-    querystring = {
-        "pr": "ucpro",
-        "fr": "android",
-        "kps": kps,
-        "sign": sign,
-        "vcode": vcode,
-    }
-    response = httpx.post(url=url, json={"sign_cyclic": True}, params=querystring)
-    if response.status_code == 200:
-        if response.json()["code"] != 0:
-            logger.warning(response.json()["message"])
+        if endpoint == "sign":
+            response = client.post("sign", json={"sign_cyclic": True})
         else:
-            logger.success(
-                f"签到成功，获得容量: {human_unit(response.json()['data']['sign_daily_reward'])}"
-            )
+            response = client.get("info")
+    except httpx.HTTPError as exc:
+        raise RetryableError(f"{endpoint} 请求异常 ({type(exc).__name__})") from None
+
+    status = response.status_code
+    if status != 200:
+        temporary = status in (408, 425, 429) or status >= 500
+        error = RetryableError if temporary else CheckinError
+        raise error(f"{endpoint} HTTP {status}")
+    try:
+        result = response.json()
+    except ValueError:
+        raise RetryableError(f"{endpoint} HTTP 200，响应不是有效 JSON") from None
+    if not isinstance(result, dict) or type(result.get("code")) is not int:
+        raise RetryableError(f"{endpoint} HTTP 200，code 缺失或类型异常")
+    if result["code"] != 0:
+        raise CheckinError(f"{endpoint} 业务错误 code={result['code']}")
+    return result.get("data")
+
+
+def user_info(client):
+    data = request(client, "info")
+    sign = data.get("cap_sign") if isinstance(data, dict) else None
+    daily = sign.get("sign_daily") if isinstance(sign, dict) else None
+    if type(daily) not in (bool, int) or daily not in (0, 1):
+        raise RetryableError("info 响应的 cap_sign.sign_daily 缺失或类型异常")
+    return data
+
+
+def checkin(client):
+    # 每轮先查状态。POST 超时、响应异常或并发签到时，以查询结果为准。
+    attempted = False
+    for delay in (*BACKOFF, None):
+        try:
+            data = user_info(client)
+            if data["cap_sign"]["sign_daily"]:
+                return data, attempted
+            attempted = True
+            sign_error = None
+            try:
+                request(client, "sign")
+            except CheckinError as exc:
+                sign_error = exc
+                logger.warning("签到请求异常，正在复查状态：{}", exc)
+            data = user_info(client)
+            if data["cap_sign"]["sign_daily"]:
+                return data, True
+            if sign_error:
+                raise sign_error
+            raise RetryableError("签到后复查仍显示今日未签到")
+        except RetryableError as exc:
+            if delay is None:
+                raise
+            logger.warning("{}，{} 秒后重新查询", exc, delay)
+            time.sleep(delay)
+
+
+def human_unit(size):
+    if type(size) not in (int, float) or not 0 <= size <= 2**64:
+        return "未知"
+    size /= 1024**2
+    for unit in ("MB", "GB", "TB", "PB"):
+        if size < 1024 or unit == "PB":
+            return f"{size:.2f} {unit}"
+        size /= 1024
+
+
+def notification(data):
+    sign = data["cap_sign"]
+    lines = [
+        f"今日已签到，获得容量：{human_unit(sign.get('sign_daily_reward'))}，"
+        f"签到进度：{sign.get('sign_progress', '未知')}"
+    ]
+    expires = data.get("super_vip_exp_at")
+    expiry = "未知"
+    if type(expires) is int and 0 < expires < 253402272000000:
+        expiry = datetime.fromtimestamp(expires / 1000, CHINA).strftime("%Y-%m-%d %H:%M:%S")
+    total, used = data.get("total_capacity"), data.get("use_capacity")
+    lines.append(f"会员类型：{data.get('member_type', '未知')}，过期时间：{expiry}")
+    lines.append(f"总计容量：{human_unit(total)}，使用容量：{human_unit(used)}")
+    if type(total) is int and type(used) is int and 0 <= used <= total and total > 0:
+        lines.append(f"使用百分比：{used / total:.2%}")
+    return "\n".join(lines)
+
+
+def send_email(body):
+    host, port, email, password = (
+        os.getenv(key, "").strip() for key in ("SMTP_SERVER", "SMTP_PORT", "EMAIL", "PASSWORD")
+    )
+    if not any((host, port, email, password)):
+        logger.info("未配置邮件通知，跳过")
+        return
+    stage = "检查配置"
+    try:
+        if not all((host, email, password)):
+            raise ValueError()
+        port = int(port or "587")
+        if not 1 <= port <= 65535:
+            raise ValueError()
+        msg = EmailMessage()
+        msg["From"] = msg["To"] = email
+        msg["Subject"] = "夸克网盘自动签到"
+        msg.set_content(body)
+        context = ssl.create_default_context()
+        stage = "连接服务器"
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, timeout=20, context=context)
+        else:
+            server = smtplib.SMTP(host, port, timeout=20)
+        try:
+            if port != 465:
+                stage = "STARTTLS"
+                server.starttls(context=context)
+            stage = "登录"
+            server.login(email, password)
+            stage = "提交邮件"
+            server.send_message(msg)
+        finally:
+            server.close()
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        code = getattr(exc, "smtp_code", None)
+        detail = f"SMTP {code}" if type(code) is int else type(exc).__name__
+        print(f"::warning title=签到已确认，邮件通知失败::{stage}失败 ({detail})")
+        return
+    logger.info("邮件已提交给 SMTP 服务器")
+
+
+def main():
+    try:
+        with httpx.Client(base_url=BASE_URL, params=quark_params(), timeout=15) as client:
+            data, attempted = checkin(client)
+    except CheckinError as exc:
+        logger.error("未能确认今日签到：{}", exc)
+        return 1
+
+    if attempted or os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        logger.success(
+            "已确认今日签到，获得容量：{}", human_unit(data["cap_sign"].get("sign_daily_reward"))
+        )
+        send_email(notification(data))
     else:
-        logger.warning(f"已经签到，请勿重复签到")
+        logger.info("今日已签到，跳过重复签到和通知")
+    return 0
 
 
 if __name__ == "__main__":
-    checkin()
-    user_info()
+    raise SystemExit(main())
